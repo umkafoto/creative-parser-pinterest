@@ -14,7 +14,8 @@ P = lambda *x: os.path.join(ROOT, 'pipeline', *x)
 
 
 def sh(cmd, ok=(0,)):
-    print('$', ' '.join(os.path.relpath(c, ROOT) if os.path.isabs(c) else c for c in cmd), flush=True)
+    print('$', ' '.join(os.path.basename(c) if c == sys.executable else os.path.relpath(c, ROOT) if os.path.isabs(c) else c
+                        for c in cmd), flush=True)
     r = subprocess.run(cmd, cwd=ROOT)
     if r.returncode not in ok:
         sys.exit(f'этап упал: код {r.returncode}')
@@ -51,7 +52,7 @@ def main():
         common = ['--brief', brief, '--creative', cid]
         for rnd in range(a.rounds + 1):
             if last >= 1:
-                sh(['node', P('search.mjs'), *common, *mq])
+                sh(['node', P('search.mjs'), *common, *mq], ok=(0, 3))      # 3 — лимит Pinterest: идём дальше с тем, что есть
             if last >= 2:
                 sh([sys.executable, '-I', P('fetch.py'), *common])
             if last < 3:

@@ -10,15 +10,16 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_sub import ask, LimitReached
 from common import ROOT, OUTPUT, load_json, save_json, creative, workdir
 
-QA_TIMES = [1.0, 4.0, 6.5, 9.0, 11.0, 13.5]
 QA_SCHEMA = {'type': 'object', 'required': ['ok', 'problems'], 'properties': {
     'ok': {'type': 'boolean'}, 'problems': {'type': 'array', 'items': {'type': 'string'}}}}
 QA_PROMPT = """Проверь готовый рекламный ролик по контрольным кадрам (инструмент Read): {sheets}
-В каждом файле — кадры на {times} с, слева направо. На 9:16 красные линии — границы безопасной зоны (текст должен быть между ними).
+В каждом файле — кадры на {times} с, слева направо: по одному кадру из середины каждого слота (это РАЗНЫЕ клипы), последний — финальная карточка.
+Слоты: {slots}.
+На 9:16 красные линии — границы безопасной зоны (текст должен быть между ними).
 Требования: весь текст и кнопка между красными линиями; заголовок не больше 2 строк, текст читается; лица в клипах не закрыты текстом;
 эмодзи цветные (не квадраты); на последних кадрах видна финальная карточка (затемнение, крупный заголовок, кнопка);
 нет водяных знаков, чужого текста и логотипов в самих клипах; склейки — разные сцены, не повтор одного кадра; нет фиолетового.
-Ожидаемый текст: «{headline}» / «{sub}» / кнопка «{button}»; финал: «{end}».
+Ожидаемый текст (так задумано, это не ошибка): на клипах — «{headline}» / «{sub}» / кнопка «{button}»; на финальной карточке — «{end}» / «{end_sub}» / кнопка «{end_button}».
 ok = true, если всё в порядке. problems — конкретно по-русски: на каком кадре и что не так (пусто, если ok)."""
 
 
@@ -38,11 +39,25 @@ def main():
     ap.add_argument('--brief', required=True); ap.add_argument('--creative', required=True)
     ap.add_argument('--track'); ap.add_argument('--start', type=float); ap.add_argument('--no-qa', action='store_true')
     ap.add_argument('--pick', help='слот=номер запасного клипа, напр. 3=2,5=1 (по умолчанию первый)')
+    ap.add_argument('--qa-only', action='store_true', help='только проверка уже собранных роликов')
+    ap.add_argument('--fill-weak', action='store_true', help='черновик: пустой слот заполнить лучшим из забракованных')
     a = ap.parse_args()
     cr = creative(a.brief, a.creative)
     tpl = load_json(os.path.join(ROOT, 'templates', cr['template'], 'template.json'))
     base = workdir(a.brief, a.creative)
     sel = load_json(os.path.join(base, 'selection.json'), {})
+    weak = []
+    if a.fill_weak:
+        info, grades = load_json(os.path.join(base, 'clips.json'), {}), load_json(os.path.join(base, 'grades.json'), {})
+        for s in cr['slots']:
+            g = grades.get(str(s['n']), {})
+            if not sel.get(str(s['n'])) and g:
+                best = max((k for k in g if info.get(k, {}).get('status') == 'ok'), key=lambda k: g[k]['score'], default=None)
+                if best:
+                    x = info[best]
+                    sel[str(s['n'])] = [{'sig': best, 'file': x['file'], 'score': g[best]['score'], 'why': g[best]['why'],
+                                         'offset': round(max(0.0, min((g[best]['best'] - 0.5) / 6 * x['dur'] - 0.3, x['dur'] - (s['end'] - s['start']) - 0.05)), 2)}]
+                    weak.append(s['n'])
     pick = dict(map(int, x.split('=')) for x in a.pick.split(',')) if a.pick else {}
     T, E = tpl['duration'], cr['slots'][-1]['start']          # финальная карточка — поверх последнего слота
     segs, missing = [], []
@@ -53,7 +68,7 @@ def main():
         p = picks[min(pick.get(s['n'], 1), len(picks)) - 1]
         end = T if i == len(cr['slots']) - 1 else s['end']
         segs.append((os.path.join(ROOT, p['file']), p['offset'], s['start'], end))
-    if missing:
+    if missing and not a.qa_only:
         sys.exit(f'нет клипов для слотов {missing} — сначала search.mjs / fetch.py / grade.py')
 
     track = a.track or cr['track'].get('file')
@@ -63,15 +78,20 @@ def main():
 
     lay_dir = workdir(a.brief, a.creative, 'layers')
     spec = os.path.join(lay_dir, 'spec.json')
-    save_json(spec, {'text': cr['text'], 'formats': {k: tpl['formats'][k] for k in cr['formats']}})
-    subprocess.run(['node', os.path.join(ROOT, 'templates', cr['template'], 'layers.mjs'), spec, lay_dir], check=True, capture_output=True)
+    if not a.qa_only:
+        save_json(spec, {'text': cr['text'], 'formats': {k: tpl['formats'][k] for k in cr['formats']}})
+        subprocess.run(['node', os.path.join(ROOT, 'templates', cr['template'], 'layers.mjs'), spec, lay_dir], check=True, capture_output=True)
     fit = load_json(os.path.join(lay_dir, 'fit.json'))
+    qa_times = [round((s['start'] + (T if i == len(cr['slots']) - 1 else s['end'])) / 2, 2) for i, s in enumerate(cr['slots'])]
 
     lay = [('grad', 0, E), ('blk', 0, E), ('end', E, T)]
     results = []
     for fmt in cr['formats']:
         W, H = tpl['formats'][fmt]['w'], tpl['formats'][fmt]['h']
         out = os.path.join(out_dir, f"{cr['id']}_{fmt}.mp4")
+        results.append(out)
+        if a.qa_only:
+            continue
         cmd = ['ffmpeg', '-y', '-v', 'error']
         for f, o, s, e in segs:
             cmd += ['-ss', str(o), '-t', f'{e - s + 0.1:.3f}', '-i', f]
@@ -94,14 +114,13 @@ def main():
                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
                 '-af', f'afade=in:d=0.15,afade=out:st={T - 0.8}:d=0.8', '-movflags', '+faststart', out]
         subprocess.run(cmd, check=True)
-        results.append(out)
 
     # QA: кадры в моменты QA_TIMES, на 9:16 — красные линии safe-зоны
     sheets = []
     for fmt, out in zip(cr['formats'], results):
         sf = tpl['formats'][fmt]['safe']
         frames = []
-        for i, t in enumerate(QA_TIMES):
+        for i, t in enumerate(qa_times):
             fr = os.path.join(lay_dir, f'qa_{fmt}_{i}.png')
             subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', str(t), '-i', out, '-frames:v', '1', '-vf', 'scale=-2:960', fr], check=True)
             frames.append(fr)
@@ -115,13 +134,16 @@ def main():
 
     print('готово:', *[os.path.relpath(x, ROOT) for x in results], sep='\n  ')
     print('трек:', f'{track} с {S0:.2f} с' if track else 'НЕТ — тишина (черновик)')
+    if weak:
+        print(f'ЧЕРНОВИК: в слотах {weak} стоят забракованные клипы (годных не нашлось)')
     print('подгонка текста:', json.dumps(fit, ensure_ascii=False))
     if a.no_qa:
         return 0
     t = cr['text']
     try:
-        qa = ask(QA_PROMPT.format(sheets=', '.join(sheets), times=', '.join(map(str, QA_TIMES)), headline=t['headline'].replace('\n', ' '),
-                                  sub=t['sub'].replace('\n', ' '), button=t['button'], end=t['end_headline'].replace('\n', ' ')),
+        qa = ask(QA_PROMPT.format(sheets=', '.join(sheets), times=', '.join(map(str, qa_times)), slots='; '.join(f"{s['n']}: {s['start']}–{T if i == len(cr['slots']) - 1 else s['end']} с — {s['scene']}" for i, s in enumerate(cr['slots'])), headline=t['headline'].replace('\n', ' '),
+                                  sub=t['sub'].replace('\n', ' '), button=t['button'], end=t['end_headline'].replace('\n', ' '),
+                                  end_sub=t['end_sub'].replace('\n', ' '), end_button=t['end_button']),
                  QA_SCHEMA, dirs=[out_dir], model='sonnet')
     except LimitReached as e:
         print('QA пропущен — лимит подписки:', e); return 0

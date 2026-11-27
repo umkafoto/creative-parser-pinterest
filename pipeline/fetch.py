@@ -79,6 +79,7 @@ def main():
     cand = load_json(os.path.join(base, 'candidates.json'), {'pins': {}})['pins']
     info_path = os.path.join(base, 'clips.json')
     info = load_json(info_path, {})
+    grades = load_json(os.path.join(base, 'grades.json'), {})
     only = {int(x) for x in a.slots.split(',')} if a.slots else None
 
     want = {}
@@ -87,12 +88,16 @@ def main():
             continue
         pool = [p for p in cand.values() if slot['n'] in p['slots']]
         pool.sort(key=lambda p: (-len(p['queries']), -(p['h'] or 0), -(p['dur'] or 0)))
-        ok_have = [s for s, x in info.items() if slot['n'] in x['slots'] and x.get('status') == 'ok']
+        # «живые» кандидаты слота: скачаны и не забракованы Claude в этом слоте; забракованные не занимают место
+        g = grades.get(str(slot['n']), {})
+        ok_have = [s for s, x in info.items() if slot['n'] in x['slots'] and x.get('status') == 'ok' and g.get(s, {}).get('ok', True)]
         for p in pool:
             if len(ok_have) >= per:
                 break
             if p['sig'] in info and info[p['sig']].get('status') != 'ok':
-                continue                       # уже отбракован раньше
+                continue                       # уже отбракован раньше (не скачался, дубль, не вертикальный)
+            if not g.get(p['sig'], {}).get('ok', True):
+                continue                       # Claude забраковал его для этого слота
             want[p['sig']] = p
             if p['sig'] not in ok_have:
                 ok_have.append(p['sig'])

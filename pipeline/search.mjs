@@ -23,6 +23,8 @@ const dir = path.join(ROOT, 'work', path.basename(briefPath, '.json'), cid);
 fs.mkdirSync(dir, { recursive: true });
 const candPath = path.join(dir, 'candidates.json');
 const state = fs.existsSync(candPath) ? JSON.parse(fs.readFileSync(candPath, 'utf8')) : { done: {}, pins: {} };
+// пустая выдача — почти всегда временный лимит Pinterest, а не «ничего нет»: такие запросы повторяем
+for (const [k, v] of Object.entries(state.done)) if (!v.results) delete state.done[k];
 const save = () => { fs.writeFileSync(candPath + '.tmp', JSON.stringify(state, null, 1)); fs.renameSync(candPath + '.tmp', candPath); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const jitter = () => sleep(1000 * (cfg.delay_s[0] + Math.random() * (cfg.delay_s[1] - cfg.delay_s[0])));
@@ -82,8 +84,11 @@ const fits = p => {
 };
 
 // ---------- запросы ----------
+// Запросы слота: из брифа (en, ru) + варианты с модификаторами; extra — донабор от grade.py --refine.
+// --max-queries режет только основные, донабор идёт всегда (ради него и перезапуск).
 function queriesFor(slot) {
   const out = [];
+  const isRu = q => /[а-яё]/i.test(q);
   for (const lang of ['en', 'ru']) {
     const mods = cfg.modifiers[lang] || [];
     slot.queries[lang].forEach((q, i) => {
@@ -91,7 +96,12 @@ function queriesFor(slot) {
       for (let j = 1; j < cfg.variants_per_query && mods.length; j++) out.push(`${q} ${mods[(i + j - 1) % mods.length]}`);
     });
   }
-  return [...new Set(out)];
+  const base = maxQ ? out.slice(0, maxQ) : out;
+  const extra = (slot.queries.extra || []).flatMap(q => {
+    const mods = cfg.modifiers[isRu(q) ? 'ru' : 'en'] || [];
+    return cfg.variants_per_query > 1 && mods.length ? [q, `${q} ${mods[0]}`] : [q];
+  });
+  return [...new Set([...base, ...extra])];
 }
 
 async function searchOne(page, q) {
@@ -125,18 +135,25 @@ const page = await ctx.newPage();
 const logged = cookies.some(c => c.name === '_auth' && c.value === '1');
 console.log(file ? `cookies: ${path.relative(ROOT, file)} (${cookies.length} шт., вход: ${logged ? 'да' : 'нет — проверь экспорт'})` : 'cookies нет — без входа (только первая страница выдачи)');
 
-let total = 0;
+let total = 0, empty = 0, paused = false, blocked = false;
 try {
+  outer:
   for (const slot of cr.slots) {
     if (onlySlots && !onlySlots.includes(slot.n)) continue;
-    let qs = queriesFor(slot);
-    if (maxQ) qs = qs.slice(0, maxQ);
-    for (const q of qs) {
+    for (const q of queriesFor(slot)) {
       const key = `${slot.n}|${q}`;
       if (state.done[key]) continue;
       let res;
       try { res = await searchOne(page, q); }
       catch (e) { console.log(`  слот ${slot.n} «${q}»: ошибка ${e.message.slice(0, 120)}`); continue; }
+      if (!res.length) {
+        empty++;
+        console.log(`  слот ${slot.n} «${q}»: пустая выдача (${empty} подряд)`);
+        if (empty >= 3 && !paused) { console.log('  похоже на лимит Pinterest — пауза 90 с'); paused = true; empty = 0; await sleep(90000); }
+        else if (empty >= 3) { blocked = true; break outer; }
+        continue;
+      }
+      empty = 0;
       let found = 0, fit = 0, fresh = 0;
       for (const r of res) {
         const p = parsePin(r);
@@ -166,3 +183,7 @@ const bySlot = {};
 for (const p of Object.values(state.pins)) for (const s of p.slots) bySlot[s] = (bySlot[s] || 0) + 1;
 console.log(`новых клипов: ${total}; всего кандидатов: ${Object.keys(state.pins).length}; по слотам: ${JSON.stringify(bySlot)}`);
 console.log(candPath);
+if (blocked) {
+  console.log(`СТОП: Pinterest перестал отдавать выдачу (лимит${logged ? '' : ' без входа — помогут cookies'}). Перезапусти позже — продолжит с этого места.`);
+  process.exit(3);
+}
