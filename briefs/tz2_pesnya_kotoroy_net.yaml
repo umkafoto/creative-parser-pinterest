@@ -1,5 +1,7 @@
 id: tz2
 title: "Песня, которой нет ни у кого"
+template: hitoria
+formats: ["9x16", "4x5"]
 headline: 'Песня, которой<br><span class="y">нет ни у кого</span> ❤️'
 subheadline: 'Про маму, любимого, друга или ребёнка.<br>С именем и вашими историями'
 end_headline: '<span class="y">Подари песню</span> ❤️'

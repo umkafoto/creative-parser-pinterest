@@ -1,5 +1,7 @@
 id: tz1
 title: "Не знаешь, что подарить?"
+template: hitoria
+formats: ["9x16", "4x5"]
 headline: 'Не знаешь, что подарить?<br><span class="y">Подари песню</span> 🎁'
 subheadline: 'С именем, вашими историями и любимым стилем.<br>Демо — бесплатно'
 end_headline: '<span class="y">Подари песню</span> 🎁'

@@ -1,5 +1,7 @@
 id: tz3
 title: "Сделаем песню про вашу историю"
+template: hitoria
+formats: ["9x16", "4x5"]
 headline: 'Сделаем песню<br><span class="y">про вашу историю</span> ❤️'
 subheadline: 'Как познакомились, ваши шутки и мечты —<br>всё в песне. Демо — бесплатно'
 end_headline: 'Ваша история<br><span class="y">в песне</span> ❤️'
