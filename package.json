@@ -1,0 +1,10 @@
+{
+  "name": "creative-parser-pinterest",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fontsource/inter": "^5.3.0",
+    "@fontsource/noto-color-emoji": "^5.1.0",
+    "playwright": "^1.65.1"
+  }
+}

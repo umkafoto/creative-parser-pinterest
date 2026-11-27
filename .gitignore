@@ -34,3 +34,6 @@ __pycache__/
 
 # --- Локальные настройки Claude ---
 .claude/settings.local.json
+
+# рабочие файлы конвейера
+work/
