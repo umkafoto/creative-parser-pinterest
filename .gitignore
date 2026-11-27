@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 secrets/
+.secrets/
 cookies*
 *cookies*.txt
 *cookies*.json
