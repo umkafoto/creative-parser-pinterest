@@ -1,0 +1,32 @@
+id: tz3
+title: "Сделаем песню про вашу историю"
+headline: 'Сделаем песню<br><span class="y">про вашу историю</span> ❤️'
+subheadline: 'Как познакомились, ваши шутки и мечты —<br>всё в песне. Демо — бесплатно'
+end_headline: 'Ваша история<br><span class="y">в песне</span> ❤️'
+track: null        # романтичная поп-баллада, дуэт или женский вокал
+name_in_chorus: "Дима"
+slots:
+  - slot: 1
+    scene: "Пара в машине, смеются"
+    ru: ["пара в машине смеётся"]
+    en: ["couple in car laughing", "road trip couple"]
+  - slot: 2
+    scene: "Танец на кухне / дома"
+    ru: ["пара танцует на кухне"]
+    en: ["couple dancing in kitchen", "slow dance at home"]
+  - slot: 3
+    scene: "Прогулка за руки"
+    ru: ["пара гуляет за руки", "осень"]
+    en: ["couple walking holding hands", "autumn couple walk"]
+  - slot: 4
+    scene: "Силуэты на закате, поцелуй"
+    ru: ["пара на закате силуэт"]
+    en: ["couple silhouette sunset", "couple kiss sunset cinematic"]
+  - slot: 5
+    scene: "Крупно: смех, взгляды, лоб ко лбу"
+    ru: ["влюблённые крупный план"]
+    en: ["couple close up laughing", "forehead kiss"]
+  - slot: 6
+    scene: "Объятия, тёплый свет, гирлянды (под финальной карточкой)"
+    ru: ["пара обнимается уютно", "гирлянды"]
+    en: ["couple cuddling cozy", "fairy lights couple"]

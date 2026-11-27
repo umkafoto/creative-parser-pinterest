@@ -1,0 +1,32 @@
+id: tz2
+title: "Песня, которой нет ни у кого"
+headline: 'Песня, которой<br><span class="y">нет ни у кого</span> ❤️'
+subheadline: 'Про маму, любимого, друга или ребёнка.<br>С именем и вашими историями'
+end_headline: '<span class="y">Подари песню</span> ❤️'
+track: null        # лиричный поп, женский вокал
+name_in_chorus: "Саша"
+slots:
+  - slot: 1
+    scene: "Пара обнимается / смеётся"
+    ru: ["пара обнимается эстетика", "влюблённые смеются"]
+    en: ["couple hugging aesthetic", "couple laughing cinematic"]
+  - slot: 2
+    scene: "Мама и взрослая дочь/сын обнимаются"
+    ru: ["мама и дочь обнимаются", "мама и сын"]
+    en: ["mother daughter hug", "mom and adult son hug"]
+  - slot: 3
+    scene: "Подруги/друзья смеются вместе"
+    ru: ["подруги смеются", "друзья веселятся"]
+    en: ["best friends laughing", "friends having fun aesthetic"]
+  - slot: 4
+    scene: "Ребёнок радуется, прыгает, танцует"
+    ru: ["ребёнок смеётся", "ребёнок танцует"]
+    en: ["kid laughing", "child dancing happy"]
+  - slot: 5
+    scene: "Бабушка/дедушка улыбаются, слушают"
+    ru: ["бабушка улыбается", "пожилая пара"]
+    en: ["grandma smiling", "elderly couple happy"]
+  - slot: 6
+    scene: "Семья/компания вместе, тёплый свет (под финальной карточкой)"
+    ru: ["семья вместе уютно", "семейный ужин"]
+    en: ["family together cozy", "family dinner warm light"]

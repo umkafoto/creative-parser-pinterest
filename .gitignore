@@ -1,0 +1,35 @@
+# --- Секреты: НИКОГДА не коммитить ---
+.env
+.env.*
+!.env.example
+secrets/
+cookies*
+*cookies*.txt
+*cookies*.json
+*.cookies
+storage_state*.json
+auth*.json
+
+# --- Медиа и результаты (большие файлы, лежат локально) ---
+downloads/
+output/
+cache/
+layers/
+L_*/
+*.mp4
+*.mov
+*.webm
+*.m4a
+*.mp3
+*.wav
+*.zip
+
+# --- Окружения ---
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# --- Локальные настройки Claude ---
+.claude/settings.local.json

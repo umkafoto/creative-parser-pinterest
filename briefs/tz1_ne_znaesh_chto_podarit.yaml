@@ -1,0 +1,32 @@
+id: tz1
+title: "Не знаешь, что подарить?"
+headline: 'Не знаешь, что подарить?<br><span class="y">Подари песню</span> 🎁'
+subheadline: 'С именем, вашими историями и любимым стилем.<br>Демо — бесплатно'
+end_headline: '<span class="y">Подари песню</span> 🎁'
+track: null        # путь к .m4a из Suno, женский вокал, тёплая поп-баллада
+name_in_chorus: "Аня"
+slots:
+  - slot: 1
+    scene: "Человек растерянно выбирает подарок у полок/витрин"
+    ru: ["растерянный выбор подарка", "девушка в магазине подарков"]
+    en: ["confused choosing gift", "shopping for gift aesthetic"]
+  - slot: 2
+    scene: "Руки дарят/открывают коробку с бантом"
+    ru: ["вручение подарка руки", "распаковка подарка"]
+    en: ["giving gift hands", "unboxing gift surprise"]
+  - slot: 3
+    scene: "Человек слушает в наушниках и улыбается"
+    ru: ["девушка в наушниках улыбается", "слушает музыку"]
+    en: ["woman listening headphones smiling", "listening music happy"]
+  - slot: 4
+    scene: "Реакция: удивление → смех/слёзы радости"
+    ru: ["реакция на сюрприз", "счастливые слёзы"]
+    en: ["surprise reaction happy tears", "emotional reaction"]
+  - slot: 5
+    scene: "Объятия двоих (пара или друзья)"
+    ru: ["объятия", "обнимашки эстетика"]
+    en: ["hug emotional slow motion", "people hugging cinematic"]
+  - slot: 6
+    scene: "Тёплый общий план: смеются вместе, гирлянды (под финальной карточкой)"
+    ru: ["смеются вместе уютно", "гирлянды вечер"]
+    en: ["laughing together cozy", "fairy lights cozy evening"]
