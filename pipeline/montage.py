@@ -4,16 +4,19 @@
 Трек: --track, иначе track.file из брифа; без трека — тишина (черновик для проверки картинки).
 Старт трека: --start, иначе ищется строка с именем в субтитрах Suno (за 0,25 с до неё), иначе 0.
 Выход: output/<бриф>/<ролик>_<формат>.mp4 и output/<бриф>/<ролик>_qa.jpg; итог проверки — <ролик>_qa.json."""
-import argparse, json, os, re, subprocess, sys
+import argparse, json, math, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_sub import ask, LimitReached
 from common import ROOT, OUTPUT, load_json, save_json, creative, workdir
+from grade import offset_for
 
 QA_SCHEMA = {'type': 'object', 'required': ['ok', 'problems'], 'properties': {
     'ok': {'type': 'boolean'}, 'problems': {'type': 'array', 'items': {'type': 'string'}}}}
 QA_PROMPT = """Проверь готовый рекламный ролик по контрольным кадрам (инструмент Read): {sheets}
-В каждом файле — кадры на {times} с, слева направо: по одному кадру из середины каждого слота (это РАЗНЫЕ клипы), последний — финальная карточка.
+В каждом файле — кадры на {times} с, по строкам слева направо, сверху вниз: по одному кадру из середины каждого слота (это РАЗНЫЕ клипы),
+последний — финальная карточка. Файлы — разные форматы одного ролика (кадрирование у форматов разное, это нормально).
+Низ вертикального кадра специально затемнён градиентом — присмотрись, люди там могут быть.
 Слоты: {slots}.
 На 9:16 красные линии — границы безопасной зоны (текст должен быть между ними).
 Требования: весь текст и кнопка между красными линиями; заголовок не больше 2 строк, текст читается; лица в клипах не закрыты текстом;
@@ -21,6 +24,72 @@ QA_PROMPT = """Проверь готовый рекламный ролик по 
 нет водяных знаков, чужого текста и логотипов в самих клипах; склейки — разные сцены, не повтор одного кадра; нет фиолетового.
 Ожидаемый текст (так задумано, это не ошибка): на клипах — «{headline}» / «{sub}» / кнопка «{button}»; на финальной карточке — «{end}» / «{end_sub}» / кнопка «{end_button}».
 ok = true, если всё в порядке. problems — конкретно по-русски: на каком кадре и что не так (пусто, если ok)."""
+
+
+FACES_SCHEMA = {'type': 'object', 'required': ['items'], 'properties': {'items': {'type': 'array', 'items': {
+    'type': 'object', 'required': ['id', 'faces', 'top', 'bottom'], 'properties': {
+        'id': {'type': 'integer'}, 'faces': {'type': 'boolean'}, 'top': {'type': 'number'}, 'bottom': {'type': 'number'}}}}}}
+FACES_PROMPT = """Для монтажа нужно знать, где по высоте кадра находятся лица. Каждый файл — 3 кадра ОДНОГО вертикального отрезка видео
+(начало, середина, конец). Тонкие белые линии делят высоту на 10 равных частей (0.1, 0.2, … 0.9 сверху вниз).
+Прочитай файлы (инструмент Read). Для каждого: faces — есть ли в кадре лица/головы главных героев (не мелкие фигуры вдали);
+top и bottom — доли высоты (0 — верх кадра, 1 — низ), между которыми лежат ВСЕ головы героев на всех трёх кадрах
+(верх самой высокой головы и низ подбородка самой нижней). Без лиц: faces = false, top = 0, bottom = 0.
+Файлы: {files}"""
+
+
+def face_strip(f, offset, length, out):
+    """3 кадра отрезка в ряд, с сеткой через 10 % высоты — Claude отмечает по ней, где лица."""
+    if os.path.exists(out):
+        return
+    ins = sum((['-ss', f'{offset + length * k:.2f}', '-i', f] for k in (0.15, 0.5, 0.85)), [])
+    fc = ';'.join(f'[{i}:v]scale=-2:640,drawgrid=w=iw:h=ih/10:t=1:color=white@0.6[g{i}]' for i in range(3)) + ';[g0][g1][g2]hstack=3'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', *ins, '-filter_complex', fc, '-frames:v', '1', '-q:v', '4', out],
+                   check=True, timeout=60)
+
+
+def place(w, h, W, H, box, b0, b1, m=30, zmax=1.35):
+    """Масштаб и сдвиг кадра по вертикали так, чтобы лица (box — доли высоты) оказались над текстом (b0 в px вывода);
+    ниже текста не уводим — там самая тёмная часть градиента.
+    Возвращает (zoom, Ws, Hs, y) или None, если и с приближением не выходит."""
+    for i in range(int(round((zmax - 1) / 0.05)) + 1):
+        z = 1 + 0.05 * i
+        k = max(W / w, H / h) * z
+        Ws, Hs = 2 * math.ceil(w * k / 2), 2 * math.ceil(h * k / 2)
+        room, c = Hs - H, (Hs - H) / 2
+        if not box:
+            return z, Ws, Hs, round(c)
+        ft, fb = box[0] * Hs, box[1] * Hs
+        opts = []
+        lo, hi = max(0, fb - b0 + m), min(room, ft)                  # лица над текстом
+        if lo <= hi:
+            opts.append(min(max(c, lo), hi))
+        if opts:
+            return z, Ws, Hs, round(min(opts, key=lambda y: abs(y - c)))
+    return None
+
+
+def faces_for(cands, base, lay_dir):
+    """{key: [top, bottom] | None} для отрезков-кандидатов; кэш в faces.json."""
+    path = os.path.join(base, 'faces.json')
+    cache = load_json(path, {})
+    todo = [c for c in cands if c['key'] not in cache]
+    if todo:
+        os.makedirs(os.path.join(lay_dir, 'faces'), exist_ok=True)
+        files = []
+        for i, c in enumerate(todo, 1):
+            out = os.path.join(lay_dir, 'faces', c['key'].replace('@', '_') + '.jpg')
+            face_strip(c['file'], c['offset'], c['len'], out)
+            files.append(f'{i}. {out}')
+        try:
+            res = ask(FACES_PROMPT.format(files='\n'.join(files)), FACES_SCHEMA, dirs=[os.path.join(lay_dir, 'faces')], model='sonnet')
+            for it in res['items']:
+                if 1 <= it['id'] <= len(todo):
+                    t, b = sorted((max(0.0, min(1.0, it['top'])), max(0.0, min(1.0, it['bottom']))))
+                    cache[todo[it['id'] - 1]['key']] = [t, b] if it['faces'] and b > t else None
+            save_json(path, cache)
+        except LimitReached as e:
+            print('положение лиц не определено — лимит подписки:', e)
+    return cache
 
 
 def track_start(track, name):
@@ -41,6 +110,7 @@ def main():
     ap.add_argument('--pick', help='слот=номер запасного клипа, напр. 3=2,5=1 (по умолчанию первый)')
     ap.add_argument('--qa-only', action='store_true', help='только проверка уже собранных роликов')
     ap.add_argument('--fill-weak', action='store_true', help='черновик: пустой слот заполнить лучшим из забракованных')
+    ap.add_argument('--no-faces', action='store_true', help='не определять положение лиц (кадр по центру)')
     a = ap.parse_args()
     cr = creative(a.brief, a.creative)
     tpl = load_json(os.path.join(ROOT, 'templates', cr['template'], 'template.json'))
@@ -56,18 +126,64 @@ def main():
                 if best:
                     x = info[best]
                     sel[str(s['n'])] = [{'sig': best, 'file': x['file'], 'score': g[best]['score'], 'why': g[best]['why'],
-                                         'offset': round(max(0.0, min((g[best]['best'] - 0.5) / 6 * x['dur'] - 0.3, x['dur'] - (s['end'] - s['start']) - 0.05)), 2)}]
+                                         'offset': offset_for(g[best]['best'], 6, x['dur'], s['end'] - s['start'], x['file'])}]
                     weak.append(s['n'])
     pick = dict(map(int, x.split('=')) for x in a.pick.split(',')) if a.pick else {}
     T, E = tpl['duration'], cr['slots'][-1]['start']          # финальная карточка — поверх последнего слота
-    segs, missing = [], []
+    info = load_json(os.path.join(base, 'clips.json'), {})
+    lay_dir = workdir(a.brief, a.creative, 'layers')
+    spec = os.path.join(lay_dir, 'spec.json')
+    if not a.qa_only:
+        save_json(spec, {'text': cr['text'], 'formats': {k: tpl['formats'][k] for k in cr['formats']}})
+        subprocess.run(['node', os.path.join(ROOT, 'templates', cr['template'], 'layers.mjs'), spec, lay_dir], check=True, capture_output=True)
+    fit = load_json(os.path.join(lay_dir, 'fit.json'))
+
+    # кандидаты по слотам; для всех, кроме финального (там карточка), — где лица, чтобы не закрыть их текстом
+    slots = []
     for i, s in enumerate(cr['slots']):
-        picks = sel.get(str(s['n'])) or []
-        if not picks:
-            missing.append(s['n']); continue
-        p = picks[min(pick.get(s['n'], 1), len(picks)) - 1]
         end = T if i == len(cr['slots']) - 1 else s['end']
-        segs.append((os.path.join(ROOT, p['file']), p['offset'], s['start'], end))
+        cands = []
+        for j, p in enumerate(sel.get(str(s['n'])) or [], 1):
+            x = info.get(p['sig'], {})
+            cands.append({**p, 'n': j, 'len': end - s['start'], 'file': os.path.join(ROOT, p['file']),
+                          'w': p.get('w') or x.get('w'), 'h': p.get('h') or x.get('h'), 'key': f"{p['sig'][:12]}@{p['offset']}@{end - s['start']:.2f}"})
+        slots.append((s, end, cands))
+    check = [c for i, (s, end, cs) in enumerate(slots) if i < len(slots) - 1 for c in cs
+             if s['n'] not in pick or c['n'] == pick[s['n']]]
+    faces = faces_for(check, base, lay_dir) if check and not a.qa_only and not a.no_faces else {}
+
+    segs, missing, used, report = [], [], set(), []
+    for i, (s, end, cands) in enumerate(slots):
+        if not cands:
+            missing.append(s['n']); continue
+        final = i == len(slots) - 1
+        if s['n'] in pick:
+            pool = [cands[min(pick[s['n']], len(cands)) - 1]]
+        else:
+            pool = [c for c in cands if c['sig'] not in used] or cands
+            if final:
+                pool = pool[:1]
+        best = None
+        for c in pool:
+            box = None if final else faces.get(c['key'])
+            crops, zmax, bad = {}, 1.0, False
+            for fmt in cr['formats']:
+                W, H = tpl['formats'][fmt]['w'], tpl['formats'][fmt]['h']
+                blk = fit[fmt]['blk']
+                r = place(c['w'] or W, c['h'] or H, W, H, box, blk['top'], blk['bottom']) if c['w'] else None
+                if not r:
+                    r, bad = place(c['w'] or W, c['h'] or H, W, H, None, 0, 0), bool(box)
+                crops[fmt] = r
+                zmax = max(zmax, r[0])
+            eff = c['score'] - 8 * (zmax - 1) - (4 if bad else 0)
+            if best is None or eff > best[0]:
+                best = (eff, c, crops, zmax, bad, box)
+        _, c, crops, zmax, bad, box = best
+        used.add(c['sig'])
+        segs.append((c['file'], c['offset'], s['start'], end, crops))
+        report.append(f"слот {s['n']}: клип {c['n']} ({c['sig'][:8]}, оценка {c['score']})"
+                      + ('' if final else f", лица {'нет' if not box else f'{box[0]:.2f}–{box[1]:.2f}'}")
+                      + (f', приближение ×{zmax:.2f}' if zmax > 1 else '') + (' — ЛИЦА ПОД ТЕКСТОМ' if bad else ''))
     if missing and not a.qa_only:
         sys.exit(f'нет клипов для слотов {missing} — сначала search.mjs / fetch.py / grade.py')
 
@@ -76,12 +192,6 @@ def main():
     out_dir = os.path.join(OUTPUT, os.path.splitext(os.path.basename(a.brief))[0])
     os.makedirs(out_dir, exist_ok=True)
 
-    lay_dir = workdir(a.brief, a.creative, 'layers')
-    spec = os.path.join(lay_dir, 'spec.json')
-    if not a.qa_only:
-        save_json(spec, {'text': cr['text'], 'formats': {k: tpl['formats'][k] for k in cr['formats']}})
-        subprocess.run(['node', os.path.join(ROOT, 'templates', cr['template'], 'layers.mjs'), spec, lay_dir], check=True, capture_output=True)
-    fit = load_json(os.path.join(lay_dir, 'fit.json'))
     qa_times = [round((s['start'] + (T if i == len(cr['slots']) - 1 else s['end'])) / 2, 2) for i, s in enumerate(cr['slots'])]
 
     lay = [('grad', 0, E), ('blk', 0, E), ('end', E, T)]
@@ -93,7 +203,7 @@ def main():
         if a.qa_only:
             continue
         cmd = ['ffmpeg', '-y', '-v', 'error']
-        for f, o, s, e in segs:
+        for f, o, s, e, _ in segs:
             cmd += ['-ss', str(o), '-t', f'{e - s + 0.1:.3f}', '-i', f]
         for l, s, e in lay:
             cmd += ['-loop', '1', '-t', str(T), '-i', os.path.join(lay_dir, fmt, l + '.png')]
@@ -101,8 +211,8 @@ def main():
             cmd += ['-ss', str(S0), '-t', str(T), '-i', track]
         else:
             cmd += ['-f', 'lavfi', '-t', str(T), '-i', 'anullsrc=r=44100:cl=stereo']
-        fc = [f'[{i}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps=30,setsar=1,'
-              f'trim=duration={e - s:.3f},setpts=PTS-STARTPTS[v{i}]' for i, (f, o, s, e) in enumerate(segs)]
+        fc = [f'[{i}:v]scale={cp[fmt][1]}:{cp[fmt][2]},crop={W}:{H}:(iw-{W})/2:{cp[fmt][3]},fps=30,setsar=1,'
+              f'trim=duration={e - s:.3f},setpts=PTS-STARTPTS[v{i}]' for i, (f, o, s, e, cp) in enumerate(segs)]
         fc.append(''.join(f'[v{i}]' for i in range(len(segs))) + f'concat=n={len(segs)}:v=1:a=0[o]')
         cur, k0 = 'o', len(segs)
         for j, (l, s, e) in enumerate(lay):
@@ -128,12 +238,16 @@ def main():
         inputs = sum((['-i', f] for f in frames), [])
         sc = 960 / tpl['formats'][fmt]['h']
         draw = (f",drawbox=y={sf['top'] * sc:.0f}:w=iw:h=3:color=red:t=fill,drawbox=y={sf['bottom'] * sc:.0f}:w=iw:h=3:color=red:t=fill" if fmt == '9x16' else '')
-        fc = ';'.join(f'[{i}:v]null{draw}[q{i}]' for i in range(len(frames))) + ';' + ''.join(f'[q{i}]' for i in range(len(frames))) + f'hstack=inputs={len(frames)}'
+        cols = 3                                    # сетка, а не одна строка: иначе после уменьшения кадры слишком мелкие
+        fc = (';'.join(f'[{i}:v]null{draw}[q{i}]' for i in range(len(frames))) + ';' + ''.join(f'[q{i}]' for i in range(len(frames)))
+              + f'concat=n={len(frames)}:v=1:a=0,tile={cols}x{-(-len(frames) // cols)}:padding=8:color=white')
         subprocess.run(['ffmpeg', '-v', 'error', '-y', *inputs, '-filter_complex', fc, '-q:v', '3', sheet], check=True)
         sheets.append(sheet)
 
     print('готово:', *[os.path.relpath(x, ROOT) for x in results], sep='\n  ')
     print('трек:', f'{track} с {S0:.2f} с' if track else 'НЕТ — тишина (черновик)')
+    for r in report:
+        print(' ', r)
     if weak:
         print(f'ЧЕРНОВИК: в слотах {weak} стоят забракованные клипы (годных не нашлось)')
     print('подгонка текста:', json.dumps(fit, ensure_ascii=False))

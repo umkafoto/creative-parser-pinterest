@@ -26,12 +26,13 @@
     "max_duration_s": 90
   },
   "download_per_slot": 12,
+  "enough_per_slot": 100,
   "grade": {
     "batch": 6,
     "model": "sonnet",
     "frames": 6
   },
-  "keep_per_slot": 3,
+  "keep_per_slot": 5,
   "min_ok_per_slot": 2,
   "look": [
     "вертикальное видео без чёрных полос",

@@ -5,7 +5,7 @@
 Итог — selection.json: по слоту ранжированный список клипов с моментом (offset), откуда резать.
 Если на слот годных меньше min_ok_per_slot — Claude по причинам отказов придумывает новые запросы и дописывает их
 в бриф (slot.queries.extra) — дальше снова search.mjs + fetch.py (это делает run.py)."""
-import argparse, os, sys
+import argparse, os, re, subprocess, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_sub import ask, LimitReached
@@ -24,6 +24,8 @@ PROMPT = """Ты отбираешь живые видеоклипы (b-roll) д�
 Прочитай каждый файл (инструмент Read) и оцени клип.
 
 ok = false, если: сцена не та; {reject}; {avoid}.
+Главное действие сцены (кто и что делает) обязательно должно быть в клипе: если его нет (например, нужен танец, а пара просто
+готовит ужин) — score не выше 5, даже если атмосфера похожа.
 score 1–10 — насколько клип хорош именно для этой сцены: 9–10 — точно та сцена, лица видны, эмоция, тёплый красивый свет,
 кадр чистый и современный; 6–8 — подходит, но слабее; 1–5 — едва подходит. Для ok = false — 1–3.
 Желательно: {look}.
@@ -42,12 +44,39 @@ REFINE = """Робот ищет видео в Pinterest для сцены: «{sc
 (короткие визуальные фразы, как подписывают видео в Pinterest; без повторов старых; без aesthetic/cinematic)."""
 
 
+def text_zone(cr):
+    """Где на вертикальном кадре ляжет текст (из шаблона) — чтобы Claude предпочитал клипы, где лица не там."""
+    tpl = load_json(os.path.join(ROOT, 'templates', cr.get('template', ''), 'template.json'), {})
+    f = tpl.get('formats', {}).get('9x16')
+    if not f or 'block_top' not in f:
+        return ''
+    a, b = round(100 * f['block_top'] / f['h']), round(100 * (f['safe']['bottom'] - 50) / f['h'])
+    return (f'Текст ролика ляжет полосой на {a}–{b} % высоты кадра (сверху вниз), лица под ним будут закрыты. '
+            f'Если лица героев в лучший момент выше {a} % или ниже {b} % высоты — +1 к оценке; если ровно в этой полосе — −1.')
+
+
 def slot_len(s):
     return s['end'] - s['start']
 
 
-def offset_for(best, frames, dur, need):
-    t = (best - 0.5) / frames * dur - 0.3
+def cuts(f):
+    """Моменты склеек внутри клипа (ffmpeg scdet)."""
+    r = subprocess.run(['ffmpeg', '-nostdin', '-v', 'info', '-i', f, '-vf', 'scale=160:-2,scdet=threshold=10', '-an', '-f', 'null', '-'],
+                       capture_output=True, text=True, timeout=120)
+    return [float(x) for x in re.findall(r'lavfi\.scd\.time: ([0-9.]+)', r.stderr)]
+
+
+def offset_for(best, frames, dur, need, f=None):
+    """Начало отрезка: лучший кадр раскадровки в середине отрезка и, по возможности, без склейки внутри (иначе
+    в слот попадает соседний план клипа — другая сцена)."""
+    tb = (best - 0.5) / frames * dur
+    lo, hi = 0.0, dur
+    if f:
+        cs = cuts(os.path.join(ROOT, f) if not os.path.isabs(f) else f)
+        lo = max([c for c in cs if c <= tb] + [0.0]); hi = min([c for c in cs if c > tb] + [dur])
+        if hi - lo < need + 0.1:
+            lo, hi = 0.0, dur                    # план короче слота — склейки не избежать
+    t = min(max(tb - need / 2, lo + 0.05), hi - need - 0.05)
     return round(max(0.0, min(t, dur - need - 0.05)), 2)
 
 
@@ -59,7 +88,7 @@ def grade_slot(cr, slot, info, grades, cfg, model, base):
         chunk = todo[at:at + b]
         files = '\n'.join(f'{i}. {os.path.join(ROOT, info[s]["sheet"])} (клип {info[s]["dur"]:.1f} с)' for i, s in enumerate(chunk, 1))
         last = 'Это последний слот — под финальной карточкой: нужен самый тёплый момент, кадр будет затемнён и поверх ляжет текст.' \
-            if slot is cr['slots'][-1] else ''
+            if slot is cr['slots'][-1] else text_zone(cr)
         prompt = PROMPT.format(title=cr['title'], idea=cr.get('idea', ''), n=slot['n'], len=slot_len(slot), scene=slot['scene'], last=last,
                                frames=frames, reject='; '.join(cfg['reject']), avoid='; '.join(cr.get('avoid', [])),
                                look='; '.join(cr.get('look') or cfg['look']), files=files)
@@ -83,7 +112,8 @@ def select(cr, info, grades, cfg):
         for s in ranked[:cfg['keep_per_slot']]:
             x = info[s]
             picks.append({'sig': s, 'file': x['file'], 'score': g[s]['score'], 'why': g[s]['why'], 'link': x.get('link'),
-                          'offset': offset_for(g[s]['best'], cfg['grade']['frames'], x['dur'], slot_len(slot)), 'dur': x['dur']})
+                          'offset': offset_for(g[s]['best'], cfg['grade']['frames'], x['dur'], slot_len(slot), x['file']), 'dur': x['dur'],
+                          'w': x.get('w'), 'h': x.get('h')})
         if picks:
             used.add(picks[0]['sig'])
         sel[str(slot['n'])] = picks

@@ -153,6 +153,8 @@ def main():
             ar = meta['h'] / meta['w']
             if ar < cfg['filter']['min_aspect'] or meta['dur'] < cfg['filter']['min_duration_s']:
                 rec['status'] = 'not_vertical_or_short'
+            elif meta['h'] < cfg['filter']['min_height']:
+                rec['status'] = 'low_res'              # в выдаче заявлено больше, а скачалось мелкое
             else:
                 h = dhash(f, min(1.0, meta['dur'] / 2))
                 dup = next((s for s, hh in hashes.items() if h is not None and bin(h ^ hh).count('1') <= 6), None)
@@ -166,6 +168,9 @@ def main():
         if rec['status'] != 'ok' and os.path.exists(f):
             os.remove(f)
         info[p['sig']] = rec
+    for x in info.values():                        # скачанные раньше, до проверки разрешения
+        if x.get('status') == 'ok' and x.get('h', 1e9) < cfg['filter']['min_height']:
+            x['status'] = 'low_res'
     for s, x in info.items():                      # слоты могли пополниться новыми запросами
         if s in cand:
             x['slots'] = sorted(set(x['slots']) | set(cand[s]['slots']))

@@ -162,9 +162,15 @@ try {
     const tasks = queriesFor(slot).map(q => ({ label: q, url: HOST + '/search/videos/?q=' + encodeURIComponent(q) + '&rs=typed',
       resource: 'BaseSearchResource', limit: cfg.pins_per_query }));
     if (logged) tasks.push(...relatedTasks(slot));          // без входа id пинов скрыты — «Похожие» недоступны
+    const extra = new Set(slot.queries.extra || []);
+    const have = () => Object.values(state.pins).filter(p => p.slots.includes(slot.n)).length;
+    let skipped = 0;
     for (const t of tasks) {
       const q = t.label, key = `${slot.n}|${q}`;
       if (state.done[key]) continue;
+      // базовых запросов хватит: лимит Pinterest бережём для донабора (extra) и «Похожих»
+      const targeted = q.startsWith('related:') || extra.has(q) || [...extra].some(x => q.startsWith(x + ' '));
+      if (!targeted && cfg.enough_per_slot && have() >= cfg.enough_per_slot) { skipped++; continue; }
       let res;
       try { res = await collect(page, t.url, t.resource, t.limit); }
       catch (e) { console.log(`  слот ${slot.n} «${q}»: ошибка ${e.message.slice(0, 120)}`); continue; }
@@ -197,6 +203,7 @@ try {
       console.log(`  слот ${slot.n} «${q}»: пинов ${res.length}, видео ${found}, подходят ${fit}, новых ${fresh}`);
       await jitter();
     }
+    if (skipped) console.log(`  слот ${slot.n}: кандидатов уже ${have()} — пропущено базовых запросов: ${skipped}`);
   }
 } finally {
   await browser.close();
