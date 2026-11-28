@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_sub import ask, LimitReached
 from common import ROOT, OUTPUT, load_json, save_json, creative, workdir
 from grade import offset_for
+from vision import text_info, window
 
 QA_SCHEMA = {'type': 'object', 'required': ['ok', 'problems'], 'properties': {
     'ok': {'type': 'boolean'}, 'problems': {'type': 'array', 'items': {'type': 'string'}}}}
@@ -27,13 +28,16 @@ ok = true, если всё в порядке. problems — конкретно п
 
 
 FACES_SCHEMA = {'type': 'object', 'required': ['items'], 'properties': {'items': {'type': 'array', 'items': {
-    'type': 'object', 'required': ['id', 'faces', 'top', 'bottom'], 'properties': {
-        'id': {'type': 'integer'}, 'faces': {'type': 'boolean'}, 'top': {'type': 'number'}, 'bottom': {'type': 'number'}}}}}}
+    'type': 'object', 'required': ['id', 'faces', 'top', 'bottom', 'text'], 'properties': {
+        'id': {'type': 'integer'}, 'faces': {'type': 'boolean'}, 'top': {'type': 'number'}, 'bottom': {'type': 'number'},
+        'text': {'type': 'string'}}}}}}
 FACES_PROMPT = """Для монтажа нужно знать, где по высоте кадра находятся лица. Каждый файл — 3 кадра ОДНОГО вертикального отрезка видео
 (начало, середина, конец). Тонкие белые линии делят высоту на 10 равных частей (0.1, 0.2, … 0.9 сверху вниз).
 Прочитай файлы (инструмент Read). Для каждого: faces — есть ли в кадре лица/головы главных героев (не мелкие фигуры вдали);
 top и bottom — доли высоты (0 — верх кадра, 1 — низ), между которыми лежат ВСЕ головы героев на всех трёх кадрах
 (верх самой высокой головы и низ подбородка самой нижней). Без лиц: faces = false, top = 0, bottom = 0.
+text — любой текст в кадре на любом из трёх кадров: субтитры, подписи, водяные знаки, @ники, логотипы и надписи брендов,
+вывески, надписи на одежде и упаковке — коротко, что именно и где; пустая строка, если текста нет совсем.
 Файлы: {files}"""
 
 
@@ -69,26 +73,35 @@ def place(w, h, W, H, box, b0, b1, m=30, zmax=1.35):
 
 
 def faces_for(cands, base, lay_dir):
-    """{key: [top, bottom] | None} для отрезков-кандидатов; кэш в faces.json."""
-    path = os.path.join(base, 'faces.json')
+    """{key: {'box': [top, bottom] | None, 'text': ''}} для отрезков-кандидатов; кэш в segments.json.
+    Сначала локально (macOS Vision, 5 кадров/с): текст в кадре и где головы героев. Затем Claude по 3 кадрам — вторая
+    проверка на текст (логотипы без букв, неразборчивые надписи); положение лиц от Claude — только если Vision недоступен."""
+    path = os.path.join(base, 'segments.json')
     cache = load_json(path, {})
     todo = [c for c in cands if c['key'] not in cache]
-    if todo:
-        os.makedirs(os.path.join(lay_dir, 'faces'), exist_ok=True)
-        files = []
-        for i, c in enumerate(todo, 1):
-            out = os.path.join(lay_dir, 'faces', c['key'].replace('@', '_') + '.jpg')
-            face_strip(c['file'], c['offset'], c['len'], out)
-            files.append(f'{i}. {out}')
-        try:
-            res = ask(FACES_PROMPT.format(files='\n'.join(files)), FACES_SCHEMA, dirs=[os.path.join(lay_dir, 'faces')], model='sonnet')
-            for it in res['items']:
-                if 1 <= it['id'] <= len(todo):
-                    t, b = sorted((max(0.0, min(1.0, it['top'])), max(0.0, min(1.0, it['bottom']))))
-                    cache[todo[it['id'] - 1]['key']] = [t, b] if it['faces'] and b > t else None
-            save_json(path, cache)
-        except LimitReached as e:
-            print('положение лиц не определено — лимит подписки:', e)
+    if not todo:
+        return cache
+    loc = {c['key']: window(c['file'], c['offset'], c['len']) for c in todo}
+    os.makedirs(os.path.join(lay_dir, 'faces'), exist_ok=True)
+    files = []
+    for i, c in enumerate(todo, 1):
+        out = os.path.join(lay_dir, 'faces', c['key'].replace('@', '_') + '.jpg')
+        face_strip(c['file'], c['offset'], c['len'], out)
+        files.append(f'{i}. {out}')
+    ai = {}
+    try:
+        res = ask(FACES_PROMPT.format(files='\n'.join(files)), FACES_SCHEMA, dirs=[os.path.join(lay_dir, 'faces')], model='sonnet')
+        for it in res['items']:
+            if 1 <= it['id'] <= len(todo):
+                t, b = sorted((max(0.0, min(1.0, it['top'])), max(0.0, min(1.0, it['bottom']))))
+                ai[todo[it['id'] - 1]['key']] = {'box': [t, b] if it['faces'] and b > t else None, 'text': it['text'].strip()}
+    except LimitReached as e:
+        print('вторая проверка отрезков пропущена — лимит подписки:', e)
+    for c in todo:
+        v, a = loc[c['key']], ai.get(c['key'], {})
+        texts = ([f"OCR: {', '.join(v['text'][:3])}"] if v and v['text'] else []) + ([a['text']] if a.get('text') else [])
+        cache[c['key']] = {'box': v['box'] if v else a.get('box'), 'text': '; '.join(texts)}
+    save_json(path, cache)
     return cache
 
 
@@ -110,7 +123,7 @@ def main():
     ap.add_argument('--pick', help='слот=номер запасного клипа, напр. 3=2,5=1 (по умолчанию первый)')
     ap.add_argument('--qa-only', action='store_true', help='только проверка уже собранных роликов')
     ap.add_argument('--fill-weak', action='store_true', help='черновик: пустой слот заполнить лучшим из забракованных')
-    ap.add_argument('--no-faces', action='store_true', help='не определять положение лиц (кадр по центру)')
+    ap.add_argument('--no-faces', action='store_true', help='без проверки отрезков Claude (лица, текст)')
     a = ap.parse_args()
     cr = creative(a.brief, a.creative)
     tpl = load_json(os.path.join(ROOT, 'templates', cr['template'], 'template.json'))
@@ -125,8 +138,9 @@ def main():
                 best = max((k for k in g if info.get(k, {}).get('status') == 'ok'), key=lambda k: g[k]['score'], default=None)
                 if best:
                     x = info[best]
+                    off = offset_for(g[best]['best'], 6, x['dur'], s['end'] - s['start'], x['file'], text_info(base, best, x['file'])['t'])
                     sel[str(s['n'])] = [{'sig': best, 'file': x['file'], 'score': g[best]['score'], 'why': g[best]['why'],
-                                         'offset': offset_for(g[best]['best'], 6, x['dur'], s['end'] - s['start'], x['file'])}]
+                                         'offset': off if off is not None else 0.0}]
                     weak.append(s['n'])
     pick = dict(map(int, x.split('=')) for x in a.pick.split(',')) if a.pick else {}
     T, E = tpl['duration'], cr['slots'][-1]['start']          # финальная карточка — поверх последнего слота
@@ -138,7 +152,8 @@ def main():
         subprocess.run(['node', os.path.join(ROOT, 'templates', cr['template'], 'layers.mjs'), spec, lay_dir], check=True, capture_output=True)
     fit = load_json(os.path.join(lay_dir, 'fit.json'))
 
-    # кандидаты по слотам; для всех, кроме финального (там карточка), — где лица, чтобы не закрыть их текстом
+    # кандидаты по слотам: каждый отрезок проверяется на текст в кадре и где головы героев (чтобы не закрыть их текстом;
+    # в финальном слоте лица не важны — там карточка)
     slots = []
     for i, s in enumerate(cr['slots']):
         end = T if i == len(cr['slots']) - 1 else s['end']
@@ -148,8 +163,7 @@ def main():
             cands.append({**p, 'n': j, 'len': end - s['start'], 'file': os.path.join(ROOT, p['file']),
                           'w': p.get('w') or x.get('w'), 'h': p.get('h') or x.get('h'), 'key': f"{p['sig'][:12]}@{p['offset']}@{end - s['start']:.2f}"})
         slots.append((s, end, cands))
-    check = [c for i, (s, end, cs) in enumerate(slots) if i < len(slots) - 1 for c in cs
-             if s['n'] not in pick or c['n'] == pick[s['n']]]
+    check = [c for s, end, cs in slots for c in cs if s['n'] not in pick or c['n'] == pick[s['n']]]
     faces = faces_for(check, base, lay_dir) if check and not a.qa_only and not a.no_faces else {}
 
     segs, missing, used, report = [], [], set(), []
@@ -161,11 +175,15 @@ def main():
             pool = [cands[min(pick[s['n']], len(cands)) - 1]]
         else:
             pool = [c for c in cands if c['sig'] not in used] or cands
-            if final:
-                pool = pool[:1]
+        seen = {c['key']: faces.get(c['key']) or {} for c in cands}
+        clean = [c for c in pool if not seen[c['key']].get('text')]
+        textual = not clean                          # у всех текст — берём лучший, но громко помечаем
+        pool = clean or pool
+        if final and s['n'] not in pick:
+            pool = pool[:1]                          # финальный: лучший по оценке, лица не важны (карточка)
         best = None
         for c in pool:
-            box = None if final else faces.get(c['key'])
+            box = None if final else seen[c['key']].get('box')
             crops, zmax, bad = {}, 1.0, False
             for fmt in cr['formats']:
                 W, H = tpl['formats'][fmt]['w'], tpl['formats'][fmt]['h']
@@ -183,7 +201,10 @@ def main():
         segs.append((c['file'], c['offset'], s['start'], end, crops))
         report.append(f"слот {s['n']}: клип {c['n']} ({c['sig'][:8]}, оценка {c['score']})"
                       + ('' if final else f", лица {'нет' if not box else f'{box[0]:.2f}–{box[1]:.2f}'}")
-                      + (f', приближение ×{zmax:.2f}' if zmax > 1 else '') + (' — ЛИЦА ПОД ТЕКСТОМ' if bad else ''))
+                      + (f', приближение ×{zmax:.2f}' if zmax > 1 else '') + (' — ЛИЦА ПОД ТЕКСТОМ' if bad else '')
+                      + (f" — ТЕКСТ В КАДРЕ: {seen[c['key']]['text']}" if textual else '')
+                      + ''.join(f"\n    запасной {x['n']} ({x['sig'][:8]}) отброшен — текст: {seen[x['key']]['text']}"
+                                for x in cands if seen[x['key']].get('text') and not textual))
     if missing and not a.qa_only:
         sys.exit(f'нет клипов для слотов {missing} — сначала search.mjs / fetch.py / grade.py')
 
@@ -255,7 +276,9 @@ def main():
         return 0
     t = cr['text']
     try:
-        qa = ask(QA_PROMPT.format(sheets=', '.join(sheets), times=', '.join(map(str, qa_times)), slots='; '.join(f"{s['n']}: {s['start']}–{T if i == len(cr['slots']) - 1 else s['end']} с — {s['scene']}" for i, s in enumerate(cr['slots'])), headline=t['headline'].replace('\n', ' '),
+        qa = ask(QA_PROMPT.format(sheets=', '.join(sheets), times=', '.join(map(str, qa_times)), slots='; '.join(f"{s['n']}: {s['start']}–{T if i == len(cr['slots']) - 1 else s['end']} с — {s['scene']}"
+                  + (' (с самого начала этого слота поверх уже идёт финальная карточка — так задумано, отдельного кадра с основным текстом здесь нет)'
+                     if i == len(cr['slots']) - 1 else '') for i, s in enumerate(cr['slots'])), headline=t['headline'].replace('\n', ' '),
                                   sub=t['sub'].replace('\n', ' '), button=t['button'], end=t['end_headline'].replace('\n', ' '),
                                   end_sub=t['end_sub'].replace('\n', ' '), end_button=t['end_button']),
                  QA_SCHEMA, dirs=[out_dir], model='sonnet')

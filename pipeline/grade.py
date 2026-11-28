@@ -10,6 +10,7 @@ import argparse, os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_sub import ask, LimitReached
 from common import ROOT, load_json, save_json, creative, workdir
+from vision import text_info, blocked
 
 SCHEMA = {'type': 'object', 'required': ['items'], 'properties': {'items': {'type': 'array', 'items': {
     'type': 'object', 'required': ['n', 'ok', 'score', 'best', 'why'],
@@ -66,18 +67,23 @@ def cuts(f):
     return [float(x) for x in re.findall(r'lavfi\.scd\.time: ([0-9.]+)', r.stderr)]
 
 
-def offset_for(best, frames, dur, need, f=None):
-    """Начало отрезка: лучший кадр раскадровки в середине отрезка и, по возможности, без склейки внутри (иначе
-    в слот попадает соседний план клипа — другая сцена)."""
+def offset_for(best, frames, dur, need, f=None, text_t=()):
+    """Начало отрезка длиной need: без текста в кадре (text_t — моменты с текстом) — обязательно; по возможности
+    без склейки внутри (иначе в слот попадает соседний план — другая сцена); ближе всего к лучшему кадру раскадровки.
+    None — чистого от текста отрезка такой длины в клипе нет."""
     tb = (best - 0.5) / frames * dur
-    lo, hi = 0.0, dur
-    if f:
-        cs = cuts(os.path.join(ROOT, f) if not os.path.isabs(f) else f)
-        lo = max([c for c in cs if c <= tb] + [0.0]); hi = min([c for c in cs if c > tb] + [dur])
-        if hi - lo < need + 0.1:
-            lo, hi = 0.0, dur                    # план короче слота — склейки не избежать
-    t = min(max(tb - need / 2, lo + 0.05), hi - need - 0.05)
-    return round(max(0.0, min(t, dur - need - 0.05)), 2)
+    cs = cuts(os.path.join(ROOT, f) if f and not os.path.isabs(f) else f) if f else []
+    bad = blocked(text_t)
+    best_o = None
+    for i in range(int(max(0.0, dur - need - 0.05) / 0.05) + 1):
+        o = i * 0.05
+        e = o + need
+        if any(a < e and b > o for a, b in bad):
+            continue
+        key = (any(o + 0.05 < c < e - 0.05 for c in cs), abs(o + need / 2 - tb))
+        if best_o is None or key < best_o[0]:
+            best_o = (key, o)
+    return None if best_o is None else round(best_o[1], 2)
 
 
 def grade_slot(cr, slot, info, grades, cfg, model, base):
@@ -101,19 +107,26 @@ def grade_slot(cr, slot, info, grades, cfg, model, base):
         print(f"  слот {slot['n']}: оценено {min(at + b, len(todo))}/{len(todo)}")
 
 
-def select(cr, info, grades, cfg):
-    """Лучшие по каждому слоту; клип, ставший первым выбором в одном слоте, в других — только в запас."""
+def select(cr, info, grades, cfg, base):
+    """Лучшие по каждому слоту; клип, ставший первым выбором в одном слоте, в других — только в запас.
+    Отрезок берётся только без текста в кадре (OCR); если такого нет — клип пропускается."""
     sel, used = {}, set()
     for slot in sorted(cr['slots'], key=lambda s: s is not cr['slots'][-1]):     # сначала финальный слот — самый важный кадр
         g = grades.get(str(slot['n']), {})
         ranked = sorted((s for s, x in g.items() if x['ok'] and info.get(s, {}).get('status') == 'ok'),
                         key=lambda s: (s in used, -g[s]['score']))
         picks = []
-        for s in ranked[:cfg['keep_per_slot']]:
+        for s in ranked:
+            if len(picks) >= cfg['keep_per_slot']:
+                break
             x = info[s]
+            tx = text_info(base, s, x['file'])
+            off = offset_for(g[s]['best'], cfg['grade']['frames'], x['dur'], slot_len(slot), x['file'], tx['t'])
+            if off is None:
+                print(f"  слот {slot['n']}: {s[:8]} пропущен — текст в кадре: {', '.join(tx['s'][:3])}")
+                continue
             picks.append({'sig': s, 'file': x['file'], 'score': g[s]['score'], 'why': g[s]['why'], 'link': x.get('link'),
-                          'offset': offset_for(g[s]['best'], cfg['grade']['frames'], x['dur'], slot_len(slot), x['file']), 'dur': x['dur'],
-                          'w': x.get('w'), 'h': x.get('h')})
+                          'offset': off, 'dur': x['dur'], 'w': x.get('w'), 'h': x.get('h')})
         if picks:
             used.add(picks[0]['sig'])
         sel[str(slot['n'])] = picks
@@ -161,7 +174,7 @@ def main():
                 weak.append(slot)
     except LimitReached as e:
         print(f'лимит подписки, стоп: {e}; продолжить позже тем же запуском')
-    sel = select(cr, info, grades, cfg)
+    sel = select(cr, info, grades, cfg, base)
     save_json(os.path.join(base, 'selection.json'), sel)
     for slot in cr['slots']:
         picks = sel.get(str(slot['n']), [])

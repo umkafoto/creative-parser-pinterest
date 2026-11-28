@@ -23,7 +23,8 @@
     "max_aspect": 1.95,
     "min_height": 640,
     "min_duration_s": 3.0,
-    "max_duration_s": 90
+    "max_duration_s": 90,
+    "min_clean_s": 2.0
   },
   "download_per_slot": 12,
   "enough_per_slot": 100,

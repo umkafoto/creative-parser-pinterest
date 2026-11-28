@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import ROOT, load_json, save_json, creative, workdir
+from vision import text_info, clean_run
 
 UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
@@ -161,6 +162,8 @@ def main():
                 if dup:
                     rec['status'] = 'duplicate'; rec['dup_of'] = dup
                     info[dup]['slots'] = sorted(set(info[dup]['slots']) | set(p['slots']))
+                elif clean_run(text_info(base, p['sig'], f)['t'], meta['dur']) < cfg['filter']['min_clean_s']:
+                    rec['status'] = 'text'             # субтитры/надписи почти всё время — Claude его даже не показываем
                 else:
                     rec['status'] = 'ok'; rec['hash'] = h; hashes[p['sig']] = h
                     sheet(f, meta['dur'], os.path.join(sheets_dir, p['sig'] + '.jpg'), nfr)
