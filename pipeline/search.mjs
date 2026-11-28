@@ -26,6 +26,7 @@ const state = fs.existsSync(candPath) ? JSON.parse(fs.readFileSync(candPath, 'ut
 // пустая выдача — почти всегда временный лимит Pinterest, а не «ничего нет»: такие запросы повторяем
 for (const [k, v] of Object.entries(state.done)) if (!v.results) delete state.done[k];
 const save = () => { fs.writeFileSync(candPath + '.tmp', JSON.stringify(state, null, 1)); fs.renameSync(candPath + '.tmp', candPath); };
+const readJson = (p, d) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return d; } };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const jitter = () => sleep(1000 * (cfg.delay_s[0] + Math.random() * (cfg.delay_s[1] - cfg.delay_s[0])));
 
@@ -104,18 +105,24 @@ function queriesFor(slot) {
   return [...new Set([...base, ...extra])];
 }
 
-async function searchOne(page, q) {
+let HOST = 'https://www.pinterest.com';      // с cookies — домен аккаунта (ru.pinterest.com и т.п.), иначе csrftoken не уйдёт
+
+// Открыть страницу и собрать результаты внутреннего ресурса (поиск — BaseSearchResource, «Похожие» — RelatedModulesResource)
+async function collect(page, url, resource, limit) {
   const batches = [];
   const onResp = async r => {
-    if (!r.url().includes('/resource/BaseSearchResource/get')) return;
-    try { const j = await r.json(); batches.push(j.resource_response?.data?.results || j.resource_response?.data || []); } catch { /* не JSON */ }
+    if (!r.url().includes(`/resource/${resource}/get`)) return;
+    try {
+      const d = (await r.json()).resource_response?.data;
+      batches.push(Array.isArray(d) ? d : (d?.results || []));
+    } catch { /* не JSON */ }
   };
   page.on('response', onResp);
   try {
-    await page.goto('https://www.pinterest.com/search/videos/?q=' + encodeURIComponent(q) + '&rs=typed', { waitUntil: 'domcontentloaded', timeout: 45000 });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await page.waitForTimeout(4000);
     let seen = 0, idle = 0;
-    for (let i = 0; i < cfg.max_scrolls && batches.flat().length < cfg.pins_per_query && idle < 2; i++) {
+    for (let i = 0; i < cfg.max_scrolls && batches.flat().length < limit && idle < 2; i++) {
       await page.mouse.wheel(0, 5000);
       await page.waitForTimeout(2200);
       const n = batches.flat().length;
@@ -123,6 +130,16 @@ async function searchOne(page, q) {
     }
   } finally { page.off('response', onResp); }
   return batches.flat();
+}
+
+// «Похожие» у лучших клипов (оценка Claude >= related_min_score): самый точный источник — Pinterest сам подбирает близкие видео
+function relatedTasks(slot) {
+  const grades = readJson(path.join(dir, 'grades.json'), {})[String(slot.n)] || {};
+  const clips = readJson(path.join(dir, 'clips.json'), {});
+  return Object.entries(grades)
+    .filter(([sig, g]) => g.ok && g.score >= (cfg.related_min_score || 7) && clips[sig]?.pin && !String(clips[sig].pin).startsWith('e1_'))
+    .sort((a, b) => b[1].score - a[1].score).slice(0, cfg.related_per_slot || 2)
+    .map(([sig]) => ({ label: `related:${clips[sig].pin}`, url: `${HOST}/pin/${clips[sig].pin}/`, resource: 'RelatedModulesResource', limit: cfg.related_pins || 60 }));
 }
 
 // ---------- main ----------
@@ -133,18 +150,23 @@ const ctx = await browser.newContext({ locale: 'en-US', viewport: { width: 1366,
 if (cookies.length) await ctx.addCookies(cookies);
 const page = await ctx.newPage();
 const logged = cookies.some(c => c.name === '_auth' && c.value === '1');
-console.log(file ? `cookies: ${path.relative(ROOT, file)} (${cookies.length} шт., вход: ${logged ? 'да' : 'нет — проверь экспорт'})` : 'cookies нет — без входа (только первая страница выдачи)');
+const sub = cookies.map(c => c.domain.replace(/^\./, '')).find(d => /^[a-z]{2}\.pinterest\.com$/.test(d));
+if (sub) HOST = 'https://' + sub;
+console.log(file ? `cookies: ${path.relative(ROOT, file)} (${cookies.length} шт., вход: ${logged ? 'да' : 'нет — проверь экспорт'}, ${HOST})` : 'cookies нет — без входа (только первая страница выдачи)');
 
 let total = 0, empty = 0, paused = false, blocked = false;
 try {
   outer:
   for (const slot of cr.slots) {
     if (onlySlots && !onlySlots.includes(slot.n)) continue;
-    for (const q of queriesFor(slot)) {
-      const key = `${slot.n}|${q}`;
+    const tasks = queriesFor(slot).map(q => ({ label: q, url: HOST + '/search/videos/?q=' + encodeURIComponent(q) + '&rs=typed',
+      resource: 'BaseSearchResource', limit: cfg.pins_per_query }));
+    if (logged) tasks.push(...relatedTasks(slot));          // без входа id пинов скрыты — «Похожие» недоступны
+    for (const t of tasks) {
+      const q = t.label, key = `${slot.n}|${q}`;
       if (state.done[key]) continue;
       let res;
-      try { res = await searchOne(page, q); }
+      try { res = await collect(page, t.url, t.resource, t.limit); }
       catch (e) { console.log(`  слот ${slot.n} «${q}»: ошибка ${e.message.slice(0, 120)}`); continue; }
       if (!res.length) {
         empty++;

@@ -3,7 +3,7 @@
   python3 pipeline/fetch.py --brief briefs/pilot_hit_mama.json --creative tz1 [--per-slot 12]
 Порядок кандидатов в слоте: сколько запросов его нашли (чем больше — тем вероятнее по теме), затем разрешение.
 Файлы: work/<бриф>/<ролик>/clips/<sig>.mp4, sheets/<sig>.jpg; сведения — clips.json."""
-import argparse, json, os, subprocess, sys, urllib.request
+import argparse, json, os, re, subprocess, sys, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,21 +12,54 @@ from common import ROOT, load_json, save_json, creative, workdir
 UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 
 
+def _get(url, tmp):
+    req = urllib.request.Request(url, headers={'User-Agent': UA, 'Referer': 'https://www.pinterest.com/'})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, 'wb') as f:
+        while chunk := r.read(1 << 16):
+            f.write(chunk)
+
+
+def mp4_urls(p):
+    """Прямые mp4: из пина, иначе соседний адрес HLS-ролика (videos/mc/720p/<hash>.mp4 — у Pinterest это максимум, ~3–4 Мбит/с)."""
+    urls = [p['mp4']] if p.get('mp4') else []
+    m = re.search(r'/videos/\w+/hls/((?:[0-9a-f]{2}/){3}[0-9a-f]{32})', p.get('hls') or '')
+    if m:
+        urls.append(f'https://v1.pinimg.com/videos/mc/720p/{m.group(1)}.mp4')
+    return urls
+
+
+def hls_best(master, tmp):
+    """HLS запасным путём: явно самый крупный вариант + отдельная аудиодорожка (иначе ffmpeg мешает варианты и бьёт поток)."""
+    req = urllib.request.Request(master, headers={'User-Agent': UA})
+    text = urllib.request.urlopen(req, timeout=30).read().decode()
+    base = master.rsplit('/', 1)[0] + '/'
+    best, area, lines = None, -1, text.splitlines()
+    for i, ln in enumerate(lines):
+        m = re.search(r'RESOLUTION=(\d+)x(\d+)', ln)
+        if m and i + 1 < len(lines) and int(m[1]) * int(m[2]) > area:
+            area, best = int(m[1]) * int(m[2]), urllib.parse.urljoin(base, lines[i + 1].strip())
+    audio = re.search(r'TYPE=AUDIO[^\n]*URI="([^"]+)"', text)
+    cmd = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-user_agent', UA, '-i', best or master]
+    if audio:
+        cmd += ['-user_agent', UA, '-i', urllib.parse.urljoin(base, audio[1]), '-map', '0:v:0', '-map', '1:a:0']
+    subprocess.run(cmd + ['-c', 'copy', '-f', 'mp4', tmp], check=True, timeout=180, capture_output=True)
+
+
 def download(p, out):
     if os.path.exists(out) and os.path.getsize(out) > 10000:
         return True
     tmp = out + '.part'
+    for url in mp4_urls(p):
+        try:
+            _get(url, tmp)
+            os.replace(tmp, out)
+            return True
+        except Exception:
+            pass
     try:
-        if p.get('mp4'):
-            req = urllib.request.Request(p['mp4'], headers={'User-Agent': UA, 'Referer': 'https://www.pinterest.com/'})
-            with urllib.request.urlopen(req, timeout=60) as r, open(tmp, 'wb') as f:
-                while chunk := r.read(1 << 16):
-                    f.write(chunk)
-        elif p.get('hls'):
-            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-user_agent', UA, '-i', p['hls'], '-c', 'copy',
-                            '-f', 'mp4', tmp], check=True, timeout=180)
-        else:
-            return False
+        if not p.get('hls'):
+            raise RuntimeError('нет ни mp4, ни HLS')
+        hls_best(p['hls'], tmp)
         os.replace(tmp, out)
         return True
     except Exception as e:
@@ -87,7 +120,7 @@ def main():
         if only and slot['n'] not in only:
             continue
         pool = [p for p in cand.values() if slot['n'] in p['slots']]
-        pool.sort(key=lambda p: (-len(p['queries']), -(p['h'] or 0), -(p['dur'] or 0)))
+        pool.sort(key=lambda p: (-(len(p['queries']) + 2 * any(q.startswith('related:') for q in p['queries'])), -(p['h'] or 0), -(p['dur'] or 0)))
         # «живые» кандидаты слота: скачаны и не забракованы Claude в этом слоте; забракованные не занимают место
         g = grades.get(str(slot['n']), {})
         ok_have = [s for s, x in info.items() if slot['n'] in x['slots'] and x.get('status') == 'ok' and g.get(s, {}).get('ok', True)]
